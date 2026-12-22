@@ -1,0 +1,110 @@
+name: Build & Release Android APK (from ZIP)
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate and unzip project archive
+        id: unpack
+        run: |
+          set -euo pipefail
+          ZIP_FILE="$(find . -maxdepth 1 -type f -name '*.zip' | sort | head -n 1)"
+          if [ -z "$ZIP_FILE" ]; then
+            echo "Error: No .zip file found in the repository root."
+            exit 1
+          fi
+          echo "Using archive: $ZIP_FILE"
+
+          rm -rf _unzipped
+          mkdir -p _unzipped
+          unzip -q "$ZIP_FILE" -d _unzipped
+
+          GRADLEW_PATH="$(find _unzipped -maxdepth 3 -type f -name 'gradlew' | head -n 1)"
+          if [ -z "$GRADLEW_PATH" ]; then
+            echo "Error: gradlew was not found inside $ZIP_FILE."
+            exit 1
+          fi
+
+          PROJECT_DIR="$(dirname "$GRADLEW_PATH")"
+          echo "Detected project root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure .env from GitHub Secrets
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        env:
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          if [ -n "$TMDB_API_KEY" ]; then
+            echo "TMDB_API_KEY=$TMDB_API_KEY" > .env
+            echo "Configured TMDB_API_KEY from GitHub Secrets."
+          elif [ -f ".env.example" ]; then
+            cp .env.example .env
+            echo "No TMDB_API_KEY secret set; app will load free public catalog until a key is added."
+          else
+            touch .env
+          fi
+
+      - name: Ensure debug.keystore exists for debugConfig signing
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        run: |
+          if [ -f "debug.keystore.base64" ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64."
+          elif [ ! -f "debug.keystore" ]; then
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+            echo "Generated temporary debug.keystore."
+          fi
+
+      - name: Grant execute permission for gradlew
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        run: chmod +x gradlew
+
+      - name: Build Debug APK
+        working-directory: ${{ steps.unpack.outputs.project_dir }}
+        run: ./gradlew assembleDebug --stacktrace
+
+      - name: Upload Debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CineUnity-AndroidTV-debug
+          path: ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release on version tag (enables in-app update checker)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.unpack.outputs.project_dir }}/app/build/outputs/apk/debug/app-debug.apk
+          generate_release_notes: true
